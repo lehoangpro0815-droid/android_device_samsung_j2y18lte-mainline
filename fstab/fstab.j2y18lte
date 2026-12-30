@@ -1,0 +1,43 @@
+#
+# Android fstab file for Samsung Galaxy J2 Pro (mainline)
+# SPDX-License-Identifier: Apache-2.0
+#
+# Partition names as exposed by the kernel via PARTNAME uevents
+# (verified on-device: GPT labels are lowercase).
+
+# Boot / recovery / misc
+/dev/block/by-name/boot        /boot       emmc    defaults                                    defaults
+/dev/block/by-name/recovery    /recovery   emmc    defaults                                    defaults
+/dev/block/by-name/misc        /misc       emmc    defaults                                    defaults
+
+# System / vendor
+/dev/block/by-name/system      /system     ext4    ro,barrier=1                                wait,first_stage_mount
+/dev/block/by-name/vendor      /vendor     ext4    ro,barrier=1                                wait,first_stage_mount
+
+# Cache
+/dev/block/by-name/cache       /cache      ext4    nosuid,nodev,noatime                        wait,check,formattable,first_stage_mount
+
+# Metadata: the PIT has no such partition, so use the 20 MiB "omr" one, which
+# only stock Android uses. Aconfig flags, apexd and vold need /metadata.
+/dev/block/by-name/omr         /metadata   ext4    nosuid,nodev,noatime                        wait,check,formattable,first_stage_mount
+
+# Data. Encrypted: turning this on or off needs an empty /data. The CPU has AES
+# instructions, the eMMC controller can't encrypt by itself.
+/dev/block/by-name/userdata    /data       ext4    noatime,nosuid,nodev,discard,noauto_da_alloc wait,check,formattable,latemount,fileencryption=aes-256-xts:aes-256-cts:v2
+/dev/block/by-name/userdata    /data       f2fs    noatime,nosuid,nodev,discard                 wait,check,formattable,latemount,fileencryption=aes-256-xts:aes-256-cts:v2
+
+# Firmware: Wi-Fi/Bluetooth and Venus, then the modem and the audio processor
+/dev/block/by-name/apnhlos     /vendor/firmware_mnt vfat ro,context=u:object_r:firmware_mnt_file:s0,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337 wait
+/dev/block/by-name/modem       /mnt/vendor/firmware_modem vfat ro,context=u:object_r:firmware_mnt_file:s0,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337 wait
+
+# Persist
+/dev/block/by-name/persist     /mnt/vendor/persist ext4 nosuid,nodev,noatime                     wait
+
+# SD card
+/devices/platform/soc/7864900.mmc/mmc_host/mmc* auto auto defaults voldmanaged=sdcard:auto,encryptable=userdata,noemulatedsd
+
+# USB
+/devices/platform/soc/78db000.usb/*/usb* auto auto defaults voldmanaged=usb:auto,noemulatedsd
+
+# ZRAM
+/dev/block/zram0 none swap defaults zramsize=50%

@@ -1,0 +1,4 @@
+# msm_drm_quirks.rc waits for the display
+allow vendor_init gpu_device:chr_file getattr;
+
+set_prop(vendor_init, vendor_minigbm_prop)

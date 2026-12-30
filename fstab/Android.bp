@@ -1,0 +1,6 @@
+prebuilt_etc {
+    name: "fstab.j2y18lte",
+    src: "fstab.j2y18lte",
+    vendor: true,
+    ramdisk_available: true,
+}

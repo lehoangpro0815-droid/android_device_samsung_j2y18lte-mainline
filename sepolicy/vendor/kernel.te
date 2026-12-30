@@ -1,0 +1,7 @@
+# The Wi-Fi calibration in /vendor/firmware is a link to the persist partition. The kernel may
+# not go there, it gets the file from ueventd.
+dontaudit kernel mnt_vendor_file:dir search;
+
+# The kernel also fills its own devtmpfs, which Android doesn't use
+dontaudit kernel device:dir { add_name create remove_name write };
+dontaudit kernel device:{ blk_file chr_file } { create setattr unlink };

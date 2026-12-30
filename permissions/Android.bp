@@ -1,0 +1,32 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Also leaves out the packages for this hardware. Remove them from "overrides" together with
+// the features once there are drivers.
+prebuilt_etc {
+    name: "j2y18lte-unavailable-hardware.xml",
+    src: "j2y18lte-unavailable-hardware.xml",
+    sub_dir: "permissions",
+    vendor: true,
+    overrides: [
+        // Camera
+        "CameraExtensionsProxy",
+        "DeviceAsWebcam",
+        "cameraserver",
+        "virtual_camera",
+
+        // Secure element (SIM or NFC)
+        "SecureElement",
+
+        // Telephony. TelephonyProvider stays, other components expect it.
+        "MmsService",
+        "SimAppDialog",
+        "TeleService",
+        "WAPPushManager",
+
+        // There are no official builds to update to
+        "Updater",
+    ],
+}

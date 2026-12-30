@@ -1,0 +1,2 @@
+# The network device is below the remote processor in sysfs
+allow { hal_wifi_default hal_wifi_hostapd_default hal_wifi_supplicant_default } vendor_sysfs_remoteproc:dir search;

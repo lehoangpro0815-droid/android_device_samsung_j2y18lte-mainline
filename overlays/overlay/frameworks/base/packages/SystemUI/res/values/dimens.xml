@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- The screen has square corners: keep only the space that the privacy dot (6dp)
+         needs at the end of the status bar. -->
+    <dimen name="ongoing_appops_dot_min_padding">8dp</dimen>
+    <!-- Where the quick settings tiles start: 12dp below the 24dp status bar -->
+    <dimen name="large_screen_shade_header_height">36dp</dimen>
+</resources>

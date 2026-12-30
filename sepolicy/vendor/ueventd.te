@@ -1,0 +1,2 @@
+# The modem partition, with the firmware of the audio processor, is mounted in /mnt/vendor
+allow ueventd mnt_vendor_file:dir search;

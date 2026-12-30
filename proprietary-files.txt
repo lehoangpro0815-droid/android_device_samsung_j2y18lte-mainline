@@ -1,0 +1,6 @@
+# Wi-Fi calibration data, from the stock vendor image of SM-J250F/G
+# (for example AP_J250F... or AP_J250G...). This file is installed under a
+# vendor-specific path so it does not collide with the symlink in
+# mainline/qcom-common; scripts/mkdtbimg.py redirects the kernel's WCNSS
+# firmware-name string to this path.
+vendor/firmware/wlan/prima/WCNSS_qcom_wlan_nv.bin:vendor/firmware/qcom/j2y18lte/wcnss_nv.bin|f995f2e4555a075759e179cae023b5609a093959

@@ -1,0 +1,15 @@
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# The offline charging screen looks for the display only once, when it starts. So wait
+# for the display driver before the "charger" trigger. The driver is loaded by a service
+# from dlkm_loader_mainline.rc, which init reads before this file (alphabetical order).
+on init && property:ro.bootmode=charger
+    wait /dev/dri/card0 10
+
+# A long press of the power button continues to Android from there. Then usbd, which
+# normally starts adbd, quits because of the boot mode. Without adbd, USB stays off
+# if USB debugging is enabled.
+on property:sys.usb.config=adb && property:ro.bootmode=charger
+    start adbd

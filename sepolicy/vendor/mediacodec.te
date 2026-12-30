@@ -1,0 +1,4 @@
+# The hardware codec service gets message queues and buffers in shared memory
+# from its clients. The software codecs have the same rule in the platform
+# policy (mediaswcodec.te).
+allow mediacodec hal_codec2_client:memfd_file { getattr read write map };

@@ -1,0 +1,9 @@
+# init runs the script with an explicit shell
+allow vendor_start_remoteproc vendor_shell_exec:file { entrypoint rx_file_perms };
+allow vendor_start_remoteproc vendor_toolbox_exec:file rx_file_perms;
+
+# tee opens /dev/kmsg for reading as well
+allow vendor_start_remoteproc kernel:system syslog_read;
+
+allow vendor_start_remoteproc vendor_sysfs_remoteproc:file w_file_perms;
+r_dir_file(vendor_start_remoteproc, vendor_sysfs_remoteproc)

@@ -1,0 +1,5 @@
+# The offline charging screen looks for the display in /dev/dri
+allow charger_type gpu_device:dir r_dir_perms;
+
+# It asks for ro.charger_mode_autoboot, which we don't set
+dontaudit charger_type default_prop:file r_file_perms;

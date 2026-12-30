@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- J2 Pro has capacitive Home, Back and App switch keys, so no navigation bar. -->
+    <bool name="config_showNavigationBar">false</bool>
+    <!-- Home (1) + Back (2) + App switch (16) -->
+    <integer name="config_deviceHardwareKeys">19</integer>
+    <!-- Only the Home key wakes the device (1) -->
+    <integer name="config_deviceHardwareWakeKeys">1</integer>
+
+    <!-- Only one plane of the display controller can scale, and the window of an app
+         needs it during animations. Otherwise the GPU has to compose the screen, which
+         takes longer than a frame. For the same reason, don't dim the launcher behind
+         the window and don't round its corners; the screen has square ones anyway. -->
+    <item name="config_wallpaperMaxScale" format="float" type="dimen">1.0</item>
+    <bool name="config_enableAppLaunchBlur">false</bool>
+    <bool name="config_supportsRoundedCornersOnWindows">false</bool>
+</resources>

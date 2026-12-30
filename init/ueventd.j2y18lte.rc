@@ -1,0 +1,8 @@
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# Load modules for devices found in the device tree (panel, WCNSS, sensors...)
+modalias_handling enabled
+
+firmware_directories /vendor/firmware_mnt/image/ /mnt/vendor/firmware_modem/image/ /odm/firmware/

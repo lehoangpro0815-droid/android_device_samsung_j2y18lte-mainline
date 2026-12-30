@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  LineageOS 24.0 (Android 17) with a mainline kernel for the Samsung Galaxy
+  J2 Pro 2018 (j2y18lte, SM-J250F/G).
+
+  Save this file as .repo/local_manifests/j2y18lte.xml after
+  `repo init -u https://github.com/LineageOS/android.git -b lineage-24.0`,
+  then run `repo sync`.
+-->
+<manifest>
+
+  <remote name="lehoangpro0815" fetch="https://github.com/lehoangpro0815-droid/"
+          pushurl="ssh://git@github.com/lehoangpro0815-droid" />
+  <remote name="pereta55" fetch="https://github.com/pereta55/" />
+  <remote name="youheng7185" fetch="https://github.com/youheng7185/" />
+
+  <!-- J2 Pro device tree -->
+  <project path="device/samsung/j2y18lte"
+           name="android_device_samsung_j2y18lte-mainline"
+           remote="lehoangpro0815" revision="lineage-24.0" />
+
+  <!-- J2 Pro mainline Linux 7.1.3 kernel, pinned to the verified commit -->
+  <project path="kernel/mainline/msm89x7-mainline"
+           name="linux_j2y18lte"
+           remote="youheng7185"
+           revision="8bb699b74290241cd47617184f13006bc215e1a4"
+           clone-depth="100" />
+
+  <!-- fork: LineageOS plus a Looper and a hwui speed fix and more precompiled
+       system server methods. Merge the LineageOS changes regularly. -->
+  <remove-project name="LineageOS/android_frameworks_base" />
+  <project path="frameworks/base"
+           name="android_frameworks_base"
+           groups="pdk-cw-fs,pdk-fs,sysui-studio"
+           remote="pereta55" revision="lineage-24.0" />
+
+  <!-- fork: LineageOS plus fixes for the MSM8917 video unit -->
+  <remove-project name="LineageOS/android_external_v4l2_codec2" />
+  <project path="external/v4l2_codec2"
+           name="android_external_v4l2_codec2"
+           groups="pdk"
+           remote="pereta55" revision="lineage-24.0" />
+
+  <!-- LineageOS mainline-kernel stack (dependency closure of
+       mainline_common + mainline_qcom-common on lineage-24.0) -->
+  <project path="device/mainline/common"
+           name="LineageOS/android_device_mainline_common"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="device/mainline/qcom-common"
+           name="LineageOS/android_device_mainline_qcom-common"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="kernel/mainline/configs"
+           name="LineageOS/android_kernel_mainline_configs"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="external/linux-firmware-mainline"
+           name="LineageOS/android_external_linux-firmware-mainline"
+           remote="github" revision="lineage-24.0" />
+
+  <!-- fork: LineageOS plus faster shaders and partial clears on a3xx -->
+  <project path="external/mesa"
+           name="android_external_mesa"
+           remote="pereta55" revision="lineage-24.0" />
+
+  <!-- dep of mesa -->
+  <project path="prebuilts/mesa-build-dep"
+           name="LineageOS/android_prebuilts_mesa-build-dep"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="external/tinyhal"
+           name="LineageOS/android_external_tinyhal"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="hardware/sony/timekeep"
+           name="LineageOS/android_hardware_sony_timekeep"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="hardware/mainline/common"
+           name="LineageOS/android_hardware_mainline_common"
+           remote="github" revision="lineage-24.0" />
+
+  <!-- deps of hardware/mainline/common (audio HAL needs libasound) -->
+  <project path="external/alsa-lib"
+           name="LineageOS/android_external_alsa-lib"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="external/alsa-ucm-conf"
+           name="LineageOS/android_external_alsa-ucm-conf"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="hardware/mainline/qcom"
+           name="LineageOS/android_hardware_mainline_qcom"
+           remote="github" revision="lineage-24.0" />
+
+  <!-- fork: LineageOS plus two upstream colorspace fixes; go back to
+       LineageOS/android_external_drm_hwcomposer-upstream once it has them -->
+  <project path="external/drm_hwcomposer-upstream"
+           name="android_external_drm_hwcomposer-upstream"
+           remote="pereta55" revision="lineage-24.0" />
+
+  <!-- dep of drm_hwcomposer-upstream -->
+  <project path="external/libdisplay-info-upstream"
+           name="LineageOS/android_external_libdisplay-info-upstream"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="external/minigbm-upstream"
+           name="LineageOS/android_external_minigbm-upstream"
+           remote="github" revision="lineage-24.0" />
+
+  <project path="vendor/mainline"
+           name="LineageOS/android_vendor_mainline"
+           remote="github" revision="lineage-24.0" />
+
+</manifest>

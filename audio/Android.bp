@@ -1,0 +1,9 @@
+prebuilt_etc {
+    name: "alsa-ucm-conf-j2y18lte",
+    vendor: true,
+    relative_install_path: "alsa/ucm2/conf.d/samsung-j2y18lte",
+    srcs: [
+        "HiFi.conf",
+        "samsung-j2y18lte.conf",
+    ],
+}

@@ -1,0 +1,19 @@
+prebuilt_etc {
+    name: "init.j2y18lte.rc",
+    src: "init.j2y18lte.rc",
+    sub_dir: "init/hw",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "init.j2y18lte.charger.rc",
+    src: "init.j2y18lte.charger.rc",
+    sub_dir: "init",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "ueventd.j2y18lte.rc",
+    src: "ueventd.j2y18lte.rc",
+    vendor: true,
+}
