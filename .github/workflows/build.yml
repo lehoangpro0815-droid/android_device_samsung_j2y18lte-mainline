@@ -1,0 +1,1079 @@
+name: Build LineageOS 24.0 arm64 mainline (j2y18lte)
+
+# 64-bit Android 17 / LineageOS 24.0 for the Galaxy J2 Pro 2018
+# (SM-J250F/G, j2y18lte) on mainline Linux 7.1.3 (youheng7185/linux_j2y18lte,
+# pinned commit 8bb699b74290241cd47617184f13006bc215e1a4).
+#
+# The device tree, kernel fragment, QCDT boot packer and Wi-Fi NV DTB patch
+# live in this repository (device/samsung/j2y18lte).  local_manifest.xml pulls
+# the complete LineageOS mainline stack.
+#
+# Space: a GitHub runner has ~85 GiB free after the cleanup step, AOSP wants
+# far more.  The sync below runs in chunks and drops per-project git objects
+# after every chunk, Soong drops the source trees the target never reads, and
+# boot/recovery are packed by mkbootimg.mk into Samsung's legacy QCDT layout.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "ninja target"
+        required: false
+        default: "systemimage"
+      dexpreopt:
+        description: "WITH_DEXPREOPT (false saves ~7 GiB)"
+        required: false
+        default: "false"
+      min_free_gb:
+        description: "Abort below this much free disk after the pre-analysis prune"
+        required: false
+        default: "20"
+      disk_reserve_mb:
+        description: "Interrupt ninja below this much free disk so the checkpoint can be saved"
+        required: false
+        default: "8192"
+      resume_run_id:
+        description: "Previous run id whose los24-mainline-ckpt-<id>-* artifacts restore out/ (empty = cold build)"
+        required: false
+        default: ""
+      build_budget_minutes:
+        description: "Stop ninja cleanly after this many minutes so the checkpoint fits in the 6 h job"
+        required: false
+        default: "270"
+
+permissions:
+  contents: read
+  # gh run download of the previous run's checkpoint artifacts.
+  actions: read
+
+concurrency:
+  group: los24-arm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      # The build is CPU-bound and the job limit is 6 h, so keep the compiler
+      # cache between runs; the first run is still a cold build.
+      USE_CCACHE: "1"
+      CCACHE_DIR: /home/runner/.ccache
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 2G
+
+    steps:
+      - name: Checkout port
+        uses: actions/checkout@v4
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-los24-arm64-mainline-${{ github.run_id }}
+          restore-keys: |
+            ccache-los24-arm64-mainline-
+
+      - name: Reclaim disk space
+        run: |
+          set -euxo pipefail
+          df -h / | tail -1
+          sudo rm -rf /usr/local/lib/android \
+                      /usr/share/dotnet \
+                      /opt/hostedtoolcache \
+                      /usr/local/.ghcup \
+                      /usr/local/share/powershell \
+                      /opt/az /opt/microsoft /opt/google /opt/pipx \
+                      /usr/share/swift \
+                      /usr/local/lib/node_modules \
+                      /opt/Google \
+                      /usr/lib/firefox /usr/lib/firefox-* \
+                      /usr/lib/jvm /usr/lib/mono /usr/lib/debug \
+                      /usr/share/doc /usr/share/man /usr/share/info \
+                      /var/lib/docker /var/lib/containerd \
+                      /usr/local/aws-cli /usr/local/aws-sam-cli 2>/dev/null || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+          sudo docker image prune -a -f 2>/dev/null || true
+          df -h / | tail -1
+
+      - name: Install build dependencies
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
+            libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev zstd \
+            python3 python-is-python3 dwarves pahole
+          git lfs install --skip-repo
+          mkdir -p "$HOME/bin"
+          curl -fsSL -o "$HOME/bin/repo" https://storage.googleapis.com/git-repo-downloads/repo
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          free -g | head -2
+
+      - name: repo init (shallow)
+        run: |
+          set -euxo pipefail
+          mkdir -p source && cd source
+          repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 \
+            --depth=1 --git-lfs
+          mkdir -p .repo/local_manifests
+          cp "$GITHUB_WORKSPACE/local_manifest.xml" .repo/local_manifests/j2y18lte.xml
+
+      - name: repo sync in size-bounded chunks
+        run: |
+          set -euxo pipefail
+          cd source
+          : > sync.log
+          repo manifest -o /tmp/manifest.xml
+          python3 - <<'PY' > /tmp/chunks.txt
+          import xml.etree.ElementTree as ET
+          root = ET.parse('/tmp/manifest.xml').getroot()
+          # AOSP-toplevel projects (toolchain/pgo-profiles, device/common,
+          # trusty/, kernel/prebuilts/...) are written by `repo manifest -o`
+          # without a path attribute because their path equals their name; the
+          # first version of this filter dropped them, and the build then died
+          # on toolchain/pgo-profiles/sampling/afdo_profiles.mk.
+          paths = [p.get('path') or p.get('name') for p in root.findall('project')]
+          paths = sorted({p for p in paths if p})
+          if 'toolchain/pgo-profiles' not in paths:
+              raise SystemExit('manifest is missing toolchain/pgo-profiles')
+          # Core build first, so a broken manifest fails early; the big optional
+          # trees last.
+          order = ('build/', 'bionic/', 'art/', 'libcore/', 'external/',
+                   'frameworks/', 'system/', 'packages/', 'hardware/',
+                   'vendor/', 'device/', 'prebuilts/', 'kernel/', 'tools/',
+                   'test/', 'cts/')
+          def rank(p):
+              for i, pre in enumerate(order):
+                  if p.startswith(pre):
+                      return i
+              return len(order)
+          paths.sort(key=lambda p: (rank(p), p))
+          CHUNK = 50
+          for i in range(0, len(paths), CHUNK):
+              print(' '.join(paths[i:i + CHUNK]))
+          PY
+          mapfile -t CHUNKS < /tmp/chunks.txt
+          total=${#CHUNKS[@]}
+          echo "syncing $total chunks"
+          for i in "${!CHUNKS[@]}"; do
+            read -r -a paths <<< "${CHUNKS[$i]}"
+            echo "### chunk $((i + 1))/$total: ${#paths[@]} projects"
+            ok=0
+            for attempt in 1 2 3; do
+              if repo sync -c -j6 --no-tags --no-clone-bundle --force-sync \
+                   "${paths[@]}" >> sync.log 2>&1; then
+                ok=1
+                break
+              fi
+              echo "chunk $((i + 1)) attempt $attempt failed" >> sync.log
+              sleep 10
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "chunk $((i + 1)) failed:"
+              tail -120 sync.log
+              exit 1
+            fi
+            # The work trees are checked out now; the object stores are only
+            # needed by repo, which never runs again in this job.  Dropping
+            # them after every chunk keeps the peak near one source tree
+            # instead of objects + trees.
+            find .repo/project-objects -type d -name objects -prune \
+              -exec rm -rf {} + 2>/dev/null || true
+            df -h / | tail -1
+          done
+          echo "=== sync complete"
+          du -sh .repo . 2>/dev/null || true
+          for f in build/make/core/main.mk build/soong/Android.bp \
+                   bionic/libc/Android.bp frameworks/base/Android.bp \
+                   system/core/init/Android.bp \
+                   toolchain/pgo-profiles/sampling/afdo_profiles.mk; do
+            test -f "$f" || { echo "missing $f"; exit 1; }
+          done
+
+      - name: Pin drifted projects to the revisions the restored graph was built from
+        run: |
+          set -euxo pipefail
+          cd source
+          # The restored Soong graph globbed Kotlin sources when the tree was
+          # older.  Upstream split Twelve's PlaybackService into listener
+          # subcomponents and added Updater's TV layout after that; the stale
+          # graph does not list the new files, so kotlinc fails on the new
+          # sources.  Pin those projects to revisions that match the graph,
+          # which also makes fresh builds reproducible.
+          pin_project() {
+            path=$1 repo=$2 sha=$3
+            rm -rf "$path"
+            mkdir -p "$path"
+            curl -fsSL --retry 3 \
+              "https://github.com/$repo/archive/$sha.tar.gz" \
+              | tar -xz --strip-components=1 -C "$path"
+          }
+          pin_project packages/apps/Twelve \
+            LineageOS/android_packages_apps_Twelve \
+            ee7c6b19206bcf941536efd8ecb755892f02c942
+          pin_project packages/apps/Updater \
+            LineageOS/android_packages_apps_Updater \
+            e04a26328ec54a848fbec7762f2f06d268667591
+
+      - name: Stub the proprietary blob vendor makefile
+        run: |
+          set -euxo pipefail
+          cd source
+          test -d device/samsung/j2y18lte
+          test -f device/samsung/j2y18lte/BoardConfig.mk
+          mkdir -p vendor/samsung/j2y18lte
+          # The only proprietary blob (WCNSS NV calibration) cannot be pulled
+          # from a phone in CI; the firmware path is only needed at runtime.
+          echo "# stub: proprietary blobs are merged after the build" \
+            > vendor/samsung/j2y18lte/j2y18lte-vendor.mk
+          ls -l device/samsung/j2y18lte vendor/samsung/j2y18lte
+
+      - name: Prune source trees the system image does not use
+        env:
+          MIN_FREE_GB: ${{ inputs.min_free_gb }}
+        run: |
+          set -euxo pipefail
+          cd source
+          df -h / | tail -1
+          # The sync leaves ~20 GiB free and an arm64 AOSP 17 out/ needs more
+          # than that.  Everything below is outside systemimage's dependency
+          # graph: the NDK/PDK snapshots, the QEMU kernels and the CTS/VTS
+          # suites.
+          #
+          # cts/ and test/ used to be kept for the analysis because they define
+          # module types and filegroups, but their module graph alone pushes
+          # soong_build past 26 GiB and kills the 16 GiB runner.  The product
+          # never builds them, so drop them here and let
+          # SOONG_ALLOW_MISSING_DEPENDENCIES turn the few dangling references
+          # into warnings.  The one exception is the tiny csuite Soong plugin
+          # (test/app_compat/csuite/tools/csuite_test): it registers the
+          # csuite_test module type used by remaining Android.bp files in
+          # frameworks/base and art/test.
+          if [ -d test/app_compat/csuite/tools/csuite_test ]; then
+            rm -rf /tmp/csuite_soong_plugin
+            cp -a test/app_compat/csuite/tools/csuite_test /tmp/csuite_soong_plugin
+          fi
+          # system/libvintf's host assemble_vintf links this tiny static
+          # library from test/vts-testcase/hal; it is a build tool input of
+          # systemimage even though it lives under test/.
+          if [ -d test/vts-testcase/hal/treble/vintf/libvts_vintf_test_common ]; then
+            rm -rf /tmp/vts_vintf_test_common
+            cp -a test/vts-testcase/hal/treble/vintf/libvts_vintf_test_common /tmp/vts_vintf_test_common
+          fi
+          # frameworks/base/tools/protologtool is a host tool used while
+          # building systemimage, and its protologtool-lib links the host
+          # jsonlib Java library defined in cts/libs/json.  Keep just that
+          # directory across the cts prune.
+          if [ -d cts/libs/json ]; then
+            rm -rf /tmp/cts_libs_json
+            cp -a cts/libs/json /tmp/cts_libs_json
+          fi
+          for d in prebuilts/module_sdk prebuilts/qemu-kernel \
+                   prebuilts/abi-dumps cts test trusty external/trusty \
+                   device/generic device/google device/sample \
+                   kernel/prebuilts kernel/tests; do
+            [ -d "$d" ] && du -sh "$d" || true
+          done
+          # test/vts-testcase/vndk references vndk_abi_dump_zip, which is a
+          # genrule defined in prebuilts/abi-dumps/vndk/Android.bp.  Nothing in
+          # systemimage reads the actual .lsdump files, so keep only that
+          # genrule definition plus tiny stub inputs for its srcs globs.
+          if [ -f prebuilts/abi-dumps/vndk/Android.bp ]; then
+            cp prebuilts/abi-dumps/vndk/Android.bp /tmp/vndk_abi_dump.bp
+          fi
+          rm -rf prebuilts/module_sdk prebuilts/qemu-kernel \
+                 prebuilts/abi-dumps prebuilts/fullsdk* \
+                 cts test trusty external/trusty \
+                 device/generic device/google device/sample \
+                 kernel/prebuilts kernel/tests
+          if [ -d /tmp/csuite_soong_plugin ]; then
+            mkdir -p test/app_compat/csuite/tools
+            cp -a /tmp/csuite_soong_plugin test/app_compat/csuite/tools/csuite_test
+          fi
+          if [ -d /tmp/vts_vintf_test_common ]; then
+            mkdir -p test/vts-testcase/hal/treble/vintf
+            cp -a /tmp/vts_vintf_test_common test/vts-testcase/hal/treble/vintf/libvts_vintf_test_common
+          fi
+          if [ -d /tmp/cts_libs_json ]; then
+            mkdir -p cts/libs
+            cp -a /tmp/cts_libs_json cts/libs/json
+          fi
+          if [ -f /tmp/vndk_abi_dump.bp ]; then
+            mkdir -p prebuilts/abi-dumps/vndk
+            cp /tmp/vndk_abi_dump.bp prebuilts/abi-dumps/vndk/Android.bp
+            for v in 30 31 32 33 34; do
+              mkdir -p "prebuilts/abi-dumps/vndk/$v/stub"
+              : > "prebuilts/abi-dumps/vndk/$v/stub.lsdump"
+              : > "prebuilts/abi-dumps/vndk/$v/stub/stub.lsdump"
+            done
+          fi
+          df -h / | tail -1
+          free=$(df -k / | awk 'NR==2 {print $4}')
+          need=$(( ${MIN_FREE_GB:-20} * 1000000 ))
+          if [ "$free" -lt "$need" ]; then
+            echo "only $((free / 1024)) MiB free, the build will not fit" >&2
+            exit 1
+          fi
+
+      - name: Configure ccache and lunch
+        run: |
+          set -euxo pipefail
+          cd source
+          export LC_ALL=C
+          . build/envsetup.sh
+          lunch lineage_j2y18lte-userdebug
+          echo "TARGET_PRODUCT=$TARGET_PRODUCT"
+          echo "TARGET_ARCH=$TARGET_ARCH TARGET_2ND_ARCH=$TARGET_2ND_ARCH"
+
+      - name: Patch soong_build GC
+        run: |
+          set -euxo pipefail
+          cd source
+          # soong_build is launched with `env -i`, so GOGC/GOMEMLIMIT from the
+          # shell never reach it.  Build it with an aggressive GC target so its
+          # heap does not grow to 25+ GiB before collecting.
+          #
+          # This runs before the checkpoint restore so the manifest written at
+          # checkpoint time contains the patched file; an unchanged file is
+          # then backdated on resume instead of rebuilding soong_build.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('build/soong/cmd/soong_build/main.go')
+          s = p.read_text()
+          if 'debug.SetGCPercent' not in s:
+              assert '\t"runtime"\n' in s
+              s = s.replace('\t"runtime"\n', '\t"runtime"\n\t"runtime/debug"\n', 1)
+              assert 'func main() {\n\tflag.Parse()\n' in s
+              s = s.replace('func main() {\n\tflag.Parse()\n',
+                            'func main() {\n\tdebug.SetGCPercent(20)\n\tflag.Parse()\n', 1)
+              p.write_text(s)
+          PY
+
+      - name: Restore build checkpoint
+        if: inputs.resume_run_id != ''
+        env:
+          RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+          TARGET: ${{ inputs.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          cd source
+          RESTORE_DIR="$RUNNER_TEMP/out-restore"
+          rm -rf "$RESTORE_DIR"
+          mkdir -p "$RESTORE_DIR"
+          # A fresh sync + pre-analysis prune leaves only ~30 GiB free while
+          # the restored out/ is ~52 GiB, so every gigabyte matters.  The
+          # previous run's tiny los24-mainline-out artifact has
+          # pruned-projects.txt; delete those trees first to get ~30 GiB back.
+          META_DIR="$RESTORE_DIR/meta"
+          mkdir -p "$META_DIR"
+          gh run download "$RESUME_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n los24-mainline-out -D "$META_DIR" || true
+          if [ -f "$META_DIR/pruned-projects.txt" ]; then
+            echo "freeing source projects pruned by run $RESUME_RUN_ID"
+            # The helper keeps bootstrap projects and license text files that
+            # htmlnotice reads from metadata but ninja never lists as inputs.
+            python3 "$GITHUB_WORKSPACE/local/prune-unused-projects.py" \
+              --remove-list "$META_DIR/pruned-projects.txt"
+          else
+            echo "warning: previous pruned-projects.txt not found" >&2
+          fi
+          # repo never runs again in this job and the per-project git dirs
+          # are only metadata; keep .repo/manifests (some makefiles query it)
+          # but drop the indexes so the tree is not carrying them around.
+          du -sh .repo 2>/dev/null || true
+          rm -rf .repo/projects .repo/project-objects
+          # The remaining compiles are few, so the restored ccache is not
+          # worth 2 GiB of the disk the restored out/ needs.
+          du -sh "$HOME/.ccache" 2>/dev/null || true
+          rm -rf "$HOME/.ccache"
+          # The runner image ships a 3 GiB /swapfile.  The Build step enables
+          # 16 GiB zram swap before compiling, so this disk-backed swap is dead
+          # weight while out/ is restored; free it now instead of afterwards.
+          if [ -e /swapfile ]; then
+            if swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile; then
+              if sudo swapoff /swapfile; then
+                sudo rm -f /swapfile && echo "removed runner /swapfile before restore"
+              fi
+            else
+              sudo rm -f /swapfile && echo "removed inactive runner /swapfile"
+            fi
+          fi
+          df -h / | tail -1
+          # The previous out/ is ~63 GiB uncompressed and the checkpoint is
+          # ~25 GiB of parts.  The freshly synced/pruned source tree uses the
+          # rest of the runner disk, so there is only a few GiB of headroom:
+          # neither all parts nor even one downloaded part can stay on disk
+          # while out/ is extracted.  Stream the parts one at a time through
+          # a fifo into a single zstd|tar pipeline, keeping the compressed
+          # part artifact zip on tmpfs (/dev/shm) and streaming the single
+          # entry inside it straight into the fifo.
+          ARTIFACT_LIST="$RUNNER_TEMP/ckpt-artifacts.tsv"
+          gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RESUME_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | [.name, (.id | tostring)] | @tsv' > "$ARTIFACT_LIST"
+          PART_NAMES=$(awk -F'\t' -v prefix="los24-mainline-ckpt-${RESUME_RUN_ID}-" '
+            index($1, prefix) == 1 && length($1) == length(prefix) + 2 &&
+              substr($1, length(prefix) + 1) ~ /^[0-9][0-9]$/ { print $1 }
+          ' "$ARTIFACT_LIST" | sort)
+          echo "checkpoint parts:"; echo "$PART_NAMES"
+          test -n "$PART_NAMES"
+          SHM_DIR=""
+          if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+            shm_kb=$(df -Pk /dev/shm | awk 'NR==2 {print $4}')
+            if [ "${shm_kb:-0}" -ge 4000000 ]; then
+              SHM_DIR=$(mktemp -d /dev/shm/ckpt.XXXXXX)
+              echo "buffer checkpoint parts in $SHM_DIR"
+            fi
+          fi
+          if [ -z "$SHM_DIR" ]; then
+            echo "warning: /dev/shm has less than 4 GiB free; buffering parts on disk" >&2
+          fi
+          STREAM="$RUNNER_TEMP/ckpt.fifo"
+          rm -f "$STREAM"
+          mkfifo "$STREAM"
+          trap 'rm -f "$STREAM" "$RUNNER_TEMP/ckpt.zip"; [ -z "$SHM_DIR" ] || rm -rf "$SHM_DIR"' EXIT
+          ( zstd -d -c < "$STREAM" \
+              | tar --format=posix --preserve-permissions --no-same-owner -xf - -C . ) &
+          EXTRACT_PID=$!
+          exec 9> "$STREAM"
+          for name in $PART_NAMES; do
+            id=$(awk -F'\t' -v n="$name" '$1 == n {print $2}' "$ARTIFACT_LIST")
+            test -n "$id"
+            if [ -n "$SHM_DIR" ]; then
+              zip="$SHM_DIR/$name.zip"
+            else
+              zip="$RUNNER_TEMP/ckpt.zip"
+            fi
+            rm -f "$zip"
+            echo "downloading $name (artifact $id)"
+            curl -fsSL --retry 5 --retry-delay 5 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+              -o "$zip"
+            echo "streaming $name ($(stat -c %s "$zip") bytes)"
+            python3 - "$zip" >&9 <<'PY'
+          import shutil, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = [n for n in z.namelist() if not n.endswith("/")]
+              if len(names) != 1:
+                  raise SystemExit("expected one file in checkpoint artifact, got %r" % names)
+              with z.open(names[0]) as src:
+                  shutil.copyfileobj(src, sys.stdout.buffer, 1024 * 1024)
+          PY
+            rm -f "$zip"
+            df -h / | tail -1
+          done
+          exec 9>&-
+          wait "$EXTRACT_PID"
+          rm -f "$STREAM"
+          rm -rf "$RESTORE_DIR"
+          { [ -z "$SHM_DIR" ] || rm -rf "$SHM_DIR"; } 2>/dev/null || true
+          df -h / | tail -1
+          du -sh out 2>/dev/null || true
+          # The restored Soong graph uses the previous run's product config.
+          # Its product_config.json still carries the legacy PRIVATE_BUILD_DESC
+          # override that Android 17's gen_build_prop rejects; the device tree
+          # now says BuildDesc, so rewrite the restored copy (and drop any
+          # build.prop made from the old config) instead of re-running the
+          # whole analysis for one key.
+          for pc in $(find out/soong -name product_config.json -type f); do
+            if grep -q 'PRIVATE_BUILD_DESC=' "$pc"; then
+              sed -i 's/PRIVATE_BUILD_DESC=/BuildDesc=/g' "$pc"
+              echo "rewrote legacy build prop override in $pc"
+            fi
+          done
+          find out/soong/.intermediates/build/soong -name build.prop -delete 2>/dev/null || true
+          test -f .checkpoint-source.sha1
+          test -d out
+          NINJA=prebuilts/build-tools/linux-x86/bin/ninja
+          NINJA_FILE=$(ls out/combined-*.ninja | head -1)
+          echo "restored graph: $NINJA_FILE"
+          # The fresh sync brought back every project in the manifest,
+          # including trees the previous run had pruned.  Drop them before
+          # restoring mtimes: their Android.bp files are otherwise newer than
+          # the restored Soong graph.
+          PRUNE_TARGETS=("$TARGET")
+          if [ "$TARGET" = systemimage ]; then
+            PRUNE_TARGETS+=(ramdisk bootimage)
+          fi
+          python3 "$GITHUB_WORKSPACE/local/prune-unused-projects.py" \
+            "$NINJA" "$NINJA_FILE" "${PRUNE_TARGETS[@]}"
+          python3 "$GITHUB_WORKSPACE/local/source-manifest.py" restore-mtimes \
+            . .checkpoint-source.sha1
+          # Some kept projects were pruned before the old checkpoint manifest
+          # was written, so restore-mtimes leaves these freshly synced copies
+          # current.  They were unchanged; backdate them so microfactory does
+          # not rebuild soong_ui and license timestamps do not dirty notices.
+          for p in external/starlark-go prebuilts/runtime; do
+            if [ -d "$p" ]; then
+              find "$p" -exec touch -h -d '2020-01-01 00:00:00 UTC' {} +
+            fi
+          done
+          # Ninja deletes generated .d files after reading them unless it is
+          # run with -d keepdepfile, so the restored tree is missing every .d
+          # output.  Recreate them with their recorded mtimes; otherwise ninja
+          # treats each missing output (and everything downstream) as dirty.
+          python3 "$GITHUB_WORKSPACE/local/restore-depfiles.py" out/.ninja_log
+          # Checkpoints restored from a run before kernel.mk began prefixing
+          # module paths still have lib/modules/... entries in the system image
+          # file list.  Normalize the restored list and keep the old kernel
+          # recipe in the restored graph from rerunning and undoing it.
+          python3 "$GITHUB_WORKSPACE/local/fix-restored-kernel-file-list.py"
+          echo "=== ninja state after restore"
+          ls -l out/.ninja_log out/.ninja_deps "$NINJA_FILE" 2>&1 || true
+          head -3 "$NINJA_FILE" 2>/dev/null || true
+          head -2 out/.ninja_log 2>/dev/null || true
+          wc -l out/.ninja_log 2>/dev/null || true
+          "$NINJA" -f "$NINJA_FILE" -n -d explain \
+            -d keepdepfile -d keeprsp "$TARGET" \
+            > /tmp/ninja-dry.out 2> /tmp/ninja-explain.txt || true
+          pending=$(wc -l < /tmp/ninja-dry.out)
+          echo "resume: $pending ninja dry-run action lines pending for $TARGET"
+          head -20 /tmp/ninja-dry.out | cut -c1-300 || true
+          grep '^ninja explain:' /tmp/ninja-explain.txt \
+            | sed -E "s/^ninja explain: //; s/'[^']*'/X/g; s/[0-9]+/N/g" \
+            | sort | uniq -c | sort -rn | head -20 || true
+          head -15 /tmp/ninja-explain.txt || true
+          df -h / | tail -1
+
+      - name: Build
+        id: build
+        env:
+          RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+          TARGET: ${{ inputs.target }}
+          WITH_DEXPREOPT: ${{ inputs.dexpreopt }}
+          MIN_FREE_GB: ${{ inputs.min_free_gb }}
+          BUILD_BUDGET_MINUTES: ${{ inputs.build_budget_minutes }}
+          DISK_RESERVE_MB: ${{ inputs.disk_reserve_mb }}
+        run: |
+          set -euxo pipefail
+          cd source
+          export LC_ALL=C
+          # soong_ui normally exports these for ninja commands; we invoke the
+          # restored graph directly, so set the ones build tools read.
+          export OUT_DIR=out
+          export ANDROID_BUILD_TOP="$PWD"
+          export PYTHONDONTWRITEBYTECODE=1
+          export BUILD_DATETIME_FILE="$OUT_DIR/build_date.txt"
+          . build/envsetup.sh
+          lunch lineage_j2y18lte-userdebug
+          df -h / | tail -1
+          # Every failure so far has been in the Soong analysis, which takes a
+          # minute.  Run it on its own first so a bad module graph is reported
+          # without waiting for the build.
+          #
+          # AOSP 17 soong_build analysis needs more than the runner's 15.3 GB
+          # RAM: when it runs out, the hosted VM is shut down and the step dies
+          # with exit 143 (and even `if: always()` steps are skipped).  The
+          # runner ships with only 3 GB swap, so add temporary zram and a
+          # temporary swapfile for the analysis, then remove both so the disk
+          # and RAM go back to the build.
+          ZRAM_ON=0
+          if sudo modprobe zram num_devices=1 2>/dev/null || [ -b /dev/zram0 ]; then
+            if [ -b /dev/zram0 ]; then
+              sudo sh -c 'echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true'
+              if sudo sh -c 'echo 16G > /sys/block/zram0/disksize'; then
+                sudo mkswap /dev/zram0
+                if sudo swapon -p 100 /dev/zram0; then
+                  ZRAM_ON=1
+                  echo "zram swap enabled (16G)"
+                fi
+              fi
+            fi
+          fi
+          # The temporary disk-backed swapfile is only needed for the fresh
+          # soong_build analysis.  On resume the graph is restored, so skip
+          # it and keep the disk for out/.
+          if [ -z "${RESUME_RUN_ID:-}" ]; then
+            if [ "$ZRAM_ON" = 1 ]; then SWAP_GB=16; else SWAP_GB=20; fi
+            echo "swapfile ${SWAP_GB}G (zram=$ZRAM_ON)"
+            sudo fallocate -l "${SWAP_GB}G" /swapfile2 \
+              || sudo dd if=/dev/zero of=/swapfile2 bs=1M count=$((SWAP_GB * 1024)) status=none
+            sudo chmod 600 /swapfile2
+            sudo mkswap /swapfile2
+            sudo swapon /swapfile2
+          else
+            echo "resume: skipping temporary analysis swapfile"
+          fi
+          free -m
+          swapon --show
+
+          # cts/ and test/ are gone; the handful of core modules that refer to
+          # modules defined there would otherwise abort the analysis.
+          export SOONG_ALLOW_MISSING_DEPENDENCIES=true
+          (
+            while true; do
+              sleep 15
+              echo "mem $(date -u +%T) avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)MB swapfree=$(awk '/SwapFree/{print int($2/1024)}' /proc/meminfo)MB"
+            done
+          ) &
+          MEMLOG=$!
+          if [ -z "${RESUME_RUN_ID:-}" ]; then
+            m nothing -j4 2>&1 | tee soong.log
+          else
+            echo "resume: keeping restored Soong graph; skipping m nothing" | tee soong.log
+          fi
+          kill "$MEMLOG" 2>/dev/null || true
+          # The build runs for hours with only 16 GB RAM.  Keep the 16 GB
+          # zram swap active for it, but drop the disk-backed swapfile so the
+          # disk stays free for out/.  Without zram, keep the swapfile.
+          if [ ! -e /swapfile2 ]; then
+            echo "no temporary swapfile to remove"
+          elif [ "$ZRAM_ON" = 1 ]; then
+            sudo swapoff /swapfile2 || true
+            sudo rm -f /swapfile2
+            echo "keeping zram swap for the build; removed /swapfile2"
+          else
+            echo "no zram; keeping /swapfile2 for the build"
+          fi
+          # The runner image ships a 3 GiB /swapfile.  With zram active it is
+          # dead weight on a disk this build needs every gigabyte of.
+          if [ "$ZRAM_ON" = 1 ] && [ -e /swapfile ]; then
+            sudo swapoff /swapfile || true
+            sudo rm -f /swapfile && echo "removed the runner /swapfile; zram swap is active"
+          fi
+          free -m
+          swapon --show
+          df -h / | tail -1
+          echo "=== missing dependency placeholders in the generated graph"
+          grep -ho "module [^']* missing dependencies: [^']*" \
+            out/soong/build.*.ninja out/combined-*.ninja 2>/dev/null \
+            | sort -u | head -100 || true
+
+          # Analysis done: drop the source trees that no systemimage rule reads.
+          # They had to exist for soong_build (they own module types and
+          # filegroups), but nothing on this target compiles them.  Deleting
+          # them now is what makes the build fit on the runner.
+          #
+          # Which trees are safe is decided by ninja itself, not by a guess:
+          # `-t inputs` lists every file the target transitively reads, so a
+          # tree that shows up there is kept.  cts/ for instance defines
+          # modules soong needs but is not an input of systemimage, whereas
+          # prebuilts/vndk is packaged by the VNDK APEX and must stay.
+          NINJA=prebuilts/build-tools/linux-x86/bin/ninja
+          NINJA_FILE=$(ls out/combined-*.ninja | head -1)
+          echo "graph: $NINJA_FILE"
+          "$NINJA" -f "$NINJA_FILE" -t inputs "$TARGET" > /tmp/target-inputs.txt
+          echo "$TARGET inputs: $(wc -l < /tmp/target-inputs.txt) files"
+          # Every module that SOONG_ALLOW_MISSING_DEPENDENCIES turned into an
+          # `echo ... && false` placeholder is listed here, but the full list
+          # is mostly CTS/VTS tests that systemimage never touches.  Intersect
+          # the placeholder rules with ninja's own input list so the handful
+          # that will actually stop the build are visible now instead of one
+          # 2-hour run per module.
+          if [ -s /tmp/target-inputs.txt ]; then
+            echo "=== placeholder modules reachable from $TARGET"
+          python3 - <<'PY'
+          import glob, re
+          wanted = {l.rstrip('\n') for l in open('/tmp/target-inputs.txt') if l.strip()}
+          found = {}
+          def finish(outs, cmd, in_rule):
+              if in_rule and 'missing dependencies:' in cmd:
+                  reach = [o for o in outs if o in wanted]
+                  if reach:
+                      m = re.search(r"module [^']* missing dependencies: [^']*", cmd)
+                      label = m.group(0) if m else cmd.strip()[:200]
+                      for o in reach:
+                          found[o] = label
+          for path in sorted(glob.glob('out/soong/build.*.ninja')) + sorted(glob.glob('out/combined-*.ninja')):
+              outs, cmd, in_rule = [], '', False
+              with open(path, errors='replace') as f:
+                  for line in f:
+                      if line.startswith('build '):
+                          finish(outs, cmd, in_rule)
+                          in_rule = True
+                          head = line[6:].split(': ', 1)[0]
+                          outs = [o.replace('$ ', ' ').replace('$$', '$') for o in head.split()]
+                          cmd = ''
+                      elif in_rule and line[:1] in (' ', '\t'):
+                          if 'command =' in line or 'missing dependencies:' in line:
+                              cmd += line
+                      elif line.strip() == '':
+                          continue
+                      else:
+                          finish(outs, cmd, in_rule)
+                          outs, cmd, in_rule = [], '', False
+                  finish(outs, cmd, in_rule)
+          for o, label in sorted(found.items()):
+              print('NEEDED PLACEHOLDER:', label, '->', o)
+          print('needed placeholders:', len(found))
+          PY
+          fi
+          # Analysis is done, so no Android.bp is read again.  Drop every repo
+          # project that is neither an input of the target nor mentioned by a
+          # command reachable from it.  The pruner also keeps kernel/mainline
+          # (the mainline kernel is built through kernel.mk), device/mainline,
+          # hardware/mainline and vendor/mainline, build/{make,soong} and the
+          # ninja binary's own project.  ramdisk/bootimage are included so
+          # their extra host tools and init files survive too.
+          PRUNE_TARGETS=("$TARGET")
+          if [ "$TARGET" = systemimage ]; then
+            PRUNE_TARGETS+=(ramdisk bootimage)
+          fi
+          python3 "$GITHUB_WORKSPACE/local/prune-unused-projects.py" \
+            "$NINJA" "$NINJA_FILE" "${PRUNE_TARGETS[@]}"
+          test -x "$NINJA"
+          df -h / | tail -1
+          free=$(df -k / | awk 'NR==2 {print $4}')
+          need=$(( ${MIN_FREE_GB:-20} * 1000000 ))
+          if [ "$free" -lt "$need" ]; then
+            echo "only $((free / 1024)) MiB free after pruning, the build will not fit" >&2
+            exit 1
+          fi
+
+          # Call ninja on the generated graph instead of `m`: `m` would notice
+          # the deleted Android.bp files and re-run soong_build, which would
+          # fail on the modules that lived in the deleted trees.
+          echo "building $TARGET with $NINJA_FILE"
+          # A cold arm64 build takes longer than one 6 h job.  Run ninja under
+          # a time budget and a disk guard; when either trips, interrupt it
+          # cleanly (SIGINT lets ninja wait for its running commands) and let
+          # the checkpoint steps below save out/ for the next run.
+          budget_min=${BUILD_BUDGET_MINUTES:-270}
+          case "$budget_min" in
+            ''|*[!0-9]*) echo "invalid build budget: $budget_min" >&2; exit 1 ;;
+          esac
+          budget_sec=$((budget_min * 60))
+          reserve_mb=${DISK_RESERVE_MB:-8192}
+          case "$reserve_mb" in
+            ''|*[!0-9]*) echo "invalid disk reserve: $reserve_mb" >&2; exit 1 ;;
+          esac
+          echo "disk reserve: ${reserve_mb}MB"
+          FIFO="$RUNNER_TEMP/ninja.fifo"
+          NINJA_PIDFILE="$RUNNER_TEMP/ninja.pid"
+          DISK_LOW="$RUNNER_TEMP/disk-low"
+          RESLOG="$GITHUB_WORKSPACE/resources.log"
+          : > "$RESLOG"
+          rm -f "$FIFO" "$NINJA_PIDFILE" "$DISK_LOW"
+          mkfifo "$FIFO"
+          # No `| tail`: the job output has to show progress while a cold
+          # arm64 build runs for hours.  A fifo keeps tee streaming while
+          # timeout/ninja run in the background where the disk guard and the
+          # timeout can both signal ninja.
+          tee -a build.log < "$FIFO" &
+          TEE_PID=$!
+          timeout --foreground --signal=INT --kill-after=300 "$budget_sec" \
+            sh -c 'echo $$ > "$0"; exec "$@"' "$NINJA_PIDFILE" \
+            "$NINJA" -f "$NINJA_FILE" -d keepdepfile -d keeprsp \
+            -j4 "$TARGET" > "$FIFO" 2>&1 &
+          TIMEOUT_PID=$!
+          for _ in $(seq 1 100); do
+            [ -s "$NINJA_PIDFILE" ] && break
+            sleep 0.1
+          done
+          test -s "$NINJA_PIDFILE"
+          NINJA_PID=$(cat "$NINJA_PIDFILE")
+          # Memory, swap and free disk telemetry during the long build so an
+          # abrupt loss shows which resource ran out.  Stop with 8 GiB free:
+          # the checkpoint step deletes the source tree after hashing it, so
+          # there is room to compress and upload out/.
+          (
+            while true; do
+              avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+              swapfree=$(awk '/SwapFree/{print int($2/1024)}' /proc/meminfo)
+              diskfree_kb=$(df -Pk / | awk 'NR==2 {print $4}')
+              diskfree_mb=$((diskfree_kb / 1024))
+              line="res $(date -u +%T) avail=${avail}MB swapfree=${swapfree}MB diskfree=${diskfree_mb}MB"
+              echo "$line"
+              echo "$line" >> "$RESLOG"
+              if [ "$diskfree_kb" -lt $((reserve_mb * 1024)) ]; then
+                msg="reserve: disk free ${diskfree_mb}MB below ${reserve_mb}MB, interrupting ninja pid $NINJA_PID"
+                echo "$msg"
+                echo "$msg" >> "$RESLOG"
+                : > "$DISK_LOW"
+                kill -INT "$NINJA_PID" 2>/dev/null || true
+                break
+              fi
+              sleep 30
+            done
+          ) &
+          TELEM_PID=$!
+          set +e
+          wait "$TIMEOUT_PID"
+          rc=$?
+          wait "$TEE_PID"
+          tee_rc=$?
+          set -e
+          kill "$TELEM_PID" 2>/dev/null || true
+          wait "$TELEM_PID" 2>/dev/null || true
+          rm -f "$FIFO"
+          echo "ninja rc=$rc tee_rc=$tee_rc"
+          df -h / | tail -1
+
+          # ramdisk and bootimage are not dependencies of systemimage.  Build
+          # them afterwards, separately and tolerantly: a failure here must
+          # not throw away the hours spent on systemimage, and the boot.img
+          # can always be packed locally with local/mkbootimg-los24.sh.
+          if [ "$TARGET" = systemimage ] && [ "$rc" -eq 0 ]; then
+            set +e
+            timeout --foreground --signal=INT --kill-after=120 900 \
+              "$NINJA" -f "$NINJA_FILE" -d keepdepfile -d keeprsp \
+              -j4 ramdisk bootimage \
+              2>&1 | tee -a build.log
+            boot_rc=${PIPESTATUS[0]}
+            set -e
+            echo "ramdisk/bootimage rc=$boot_rc"
+            ls -l out/target/product/j2y18lte/{ramdisk.img,boot.img} 2>/dev/null || true
+            set +e
+            timeout --foreground --signal=INT --kill-after=120 900 \
+              "$NINJA" -f "$NINJA_FILE" -d keepdepfile -d keeprsp \
+              -j4 vendorimage \
+              2>&1 | tee -a build.log
+            vendor_rc=${PIPESTATUS[0]}
+            set -e
+            echo "vendorimage rc=$vendor_rc"
+            ls -l out/target/product/j2y18lte/vendor.img 2>/dev/null || true
+          fi
+
+          STATE=success
+          REASON=ok
+          if [ "$rc" -ne 0 ]; then
+            if [ -e "$DISK_LOW" ]; then
+              STATE=paused
+              REASON=disk-reserve
+            elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+              STATE=paused
+              REASON=time-budget
+            elif [ "$rc" -eq 130 ]; then
+              STATE=paused
+              REASON=interrupted
+            else
+              STATE=failed
+              REASON=ninja-rc-$rc
+            fi
+          fi
+          {
+            echo "state=$STATE"
+            echo "reason=$REASON"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$STATE" != success ]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+            echo "$STATE: $REASON (ninja rc=$rc) at $(date -u +%FT%TZ)" | tee -a "$RESLOG"
+            exit 1
+          fi
+          echo "save=false" >> "$GITHUB_OUTPUT"
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.ccache
+          key: ccache-los24-arm64-mainline-${{ github.run_id }}
+
+      - name: Collect output
+        if: always()
+        run: |
+          set -euxo pipefail
+          cd source
+          ls -lh out/target/product/j2y18lte/ 2>/dev/null | head -40 || true
+          rm -rf "$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          # Only the tail of the logs: a cold armv7 build log is hundreds of
+          # megabytes and the interesting part is always the end.
+          for f in build.log soong.log sync.log; do
+            [ -f "$f" ] && tail -c 4000000 "$f" > "$GITHUB_WORKSPACE/artifacts/$f" || true
+          done
+          [ -f "$GITHUB_WORKSPACE/resources.log" ] && \
+            cp "$GITHUB_WORKSPACE/resources.log" "$GITHUB_WORKSPACE/artifacts/" || true
+          [ -f /tmp/pruned-projects.txt ] && \
+            cp /tmp/pruned-projects.txt "$GITHUB_WORKSPACE/artifacts/" || true
+          # The disk guard lets the build finish with as little as a few hundred
+          # MB free.  Copying the ~3.5 GB system.img into artifacts/ fills the
+          # runner disk and kills the job before upload, throwing away a
+          # finished build.  out/ and the workspace are on the same filesystem,
+          # so hard-link the images instead: no data blocks are duplicated and
+          # upload-artifact streams the existing files.
+          for f in out/target/product/j2y18lte/system.img \
+                   out/target/product/j2y18lte/vendor.img \
+                   out/target/product/j2y18lte/boot.img \
+                   out/target/product/j2y18lte/recovery.img \
+                   out/target/product/j2y18lte/ramdisk.img \
+                   out/target/product/j2y18lte/kernel; do
+            [ -f "$f" ] || continue
+            ln "$f" "$GITHUB_WORKSPACE/artifacts/$(basename "$f")"
+            echo "linked $(basename "$f") ($(stat -c %s "$f") bytes)"
+          done
+          ls -lh "$GITHUB_WORKSPACE/artifacts"
+          df -h / | tail -1
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-out
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Save build checkpoint
+        id: saveckpt
+        if: always() && steps.build.outputs.save == 'true'
+        run: |
+          set -euxo pipefail
+          cd source
+          test -d out
+          df -h / | tail -1
+          python3 "$GITHUB_WORKSPACE/local/source-manifest.py" write . .checkpoint-source.sha1
+          # out/ and its source manifest are all the next run needs from this
+          # tree; the next run re-syncs source.  Delete everything else now so
+          # compressing a nearly-full out/ has room on disk.
+          find . -mindepth 1 -maxdepth 1 \
+            ! -name out ! -name .checkpoint-source.sha1 \
+            -exec rm -rf -- {} +
+          df -h / | tail -1
+          PARTS="$RUNNER_TEMP/ckpt-parts"
+          rm -rf "$PARTS"
+          mkdir -p "$PARTS"
+          tar --format=posix --preserve-permissions -cf - out .checkpoint-source.sha1 \
+            | zstd -T0 -3 -c \
+            | split -b 3500M -d -a 2 - "$PARTS/part-"
+          ls -lh "$PARTS"
+          n=0
+          : > "$GITHUB_OUTPUT"
+          for f in "$PARTS"/part-*; do
+            [ -f "$f" ] || continue
+            idx=$(printf '%02d' "$n")
+            printf 'has%s=true\n' "$idx" >> "$GITHUB_OUTPUT"
+            n=$((n + 1))
+          done
+          echo "part_count=$n" >> "$GITHUB_OUTPUT"
+          if [ "$n" -eq 0 ]; then
+            echo "no checkpoint parts produced" >&2
+            exit 1
+          fi
+          if [ "$n" -gt 12 ]; then
+            echo "checkpoint has $n parts, but only 12 upload steps are defined" >&2
+            exit 1
+          fi
+          df -h / | tail -1
+      - name: Upload checkpoint part 00
+        if: always() && steps.saveckpt.outputs.has00 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-00
+          path: ${{ runner.temp }}/ckpt-parts/part-00
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 01
+        if: always() && steps.saveckpt.outputs.has01 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-01
+          path: ${{ runner.temp }}/ckpt-parts/part-01
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 02
+        if: always() && steps.saveckpt.outputs.has02 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-02
+          path: ${{ runner.temp }}/ckpt-parts/part-02
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 03
+        if: always() && steps.saveckpt.outputs.has03 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-03
+          path: ${{ runner.temp }}/ckpt-parts/part-03
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 04
+        if: always() && steps.saveckpt.outputs.has04 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-04
+          path: ${{ runner.temp }}/ckpt-parts/part-04
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 05
+        if: always() && steps.saveckpt.outputs.has05 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-05
+          path: ${{ runner.temp }}/ckpt-parts/part-05
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 06
+        if: always() && steps.saveckpt.outputs.has06 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-06
+          path: ${{ runner.temp }}/ckpt-parts/part-06
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 07
+        if: always() && steps.saveckpt.outputs.has07 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-07
+          path: ${{ runner.temp }}/ckpt-parts/part-07
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 08
+        if: always() && steps.saveckpt.outputs.has08 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-08
+          path: ${{ runner.temp }}/ckpt-parts/part-08
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 09
+        if: always() && steps.saveckpt.outputs.has09 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-09
+          path: ${{ runner.temp }}/ckpt-parts/part-09
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 10
+        if: always() && steps.saveckpt.outputs.has10 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-10
+          path: ${{ runner.temp }}/ckpt-parts/part-10
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload checkpoint part 11
+        if: always() && steps.saveckpt.outputs.has11 == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: los24-mainline-ckpt-${{ github.run_id }}-11
+          path: ${{ runner.temp }}/ckpt-parts/part-11
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Build status
+        if: always()
+        env:
+          STATE: ${{ steps.build.outputs.state }}
+          REASON: ${{ steps.build.outputs.reason }}
+          CHECKPOINT_PARTS: ${{ steps.saveckpt.outputs.part_count }}
+        run: |
+          set -euxo pipefail
+          echo "target=${{ inputs.target }} state=${STATE:-not-run} reason=${REASON:-unknown}"
+          if [ "${STATE:-}" = "success" ]; then
+            echo "build finished: ${{ inputs.target }}"
+            exit 0
+          fi
+          if [ "${STATE:-}" = "paused" ]; then
+            if [ -n "${CHECKPOINT_PARTS:-}" ]; then
+              echo "::error title=Build paused::Build paused ($REASON); checkpoint saved ($CHECKPOINT_PARTS parts). Resume with resume_run_id=${{ github.run_id }}."
+              echo "Resume with: gh workflow run build.yml --repo $GITHUB_REPOSITORY -f resume_run_id=${{ github.run_id }} -f target=${{ inputs.target }} -f dexpreopt=${{ inputs.dexpreopt }} -f apply_framework_patches=${{ inputs.apply_framework_patches }} -f min_free_gb=${{ inputs.min_free_gb }} -f build_budget_minutes=${{ inputs.build_budget_minutes }}"
+            else
+              echo "::error title=Checkpoint failed::Build paused ($REASON) but no checkpoint parts were saved; do not resume from this run."
+            fi
+            exit 1
+          fi
+          if [ -n "${CHECKPOINT_PARTS:-}" ]; then
+            echo "::error title=Build failed::Build state=${STATE:-not-run} reason=${REASON:-unknown}; checkpoint saved ($CHECKPOINT_PARTS parts), after fixing resume with resume_run_id=${{ github.run_id }}."
+          else
+            echo "::error title=Build failed::Build state=${STATE:-not-run} reason=${REASON:-unknown}; check the logs and artifacts."
+          fi
+          exit 1
