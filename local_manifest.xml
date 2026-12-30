@@ -24,7 +24,7 @@
            name="linux_j2y18lte"
            remote="youheng7185"
            revision="8bb699b74290241cd47617184f13006bc215e1a4"
-           clone-depth="100" />
+           clone-depth="1" />
 
   <!-- fork: LineageOS plus a Looper and a hwui speed fix and more precompiled
        system server methods. Merge the LineageOS changes regularly. -->
