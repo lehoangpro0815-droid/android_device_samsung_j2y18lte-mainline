@@ -285,11 +285,22 @@ jobs:
           if [ -f prebuilts/abi-dumps/vndk/Android.bp ]; then
             cp prebuilts/abi-dumps/vndk/Android.bp /tmp/vndk_abi_dump.bp
           fi
+          # AOSP's hardware HAL apexes (gatekeeper/keymint nonsecure) use the
+          # com.google.cf.apex.key/certificate modules, which are defined in
+          # device/google/cuttlefish/apex/keys.  Keep that tiny directory.
+          if [ -d device/google/cuttlefish/apex/keys ]; then
+            rm -rf /tmp/cf_apex_keys
+            cp -a device/google/cuttlefish/apex/keys /tmp/cf_apex_keys
+          fi
           rm -rf prebuilts/module_sdk prebuilts/qemu-kernel \
                  prebuilts/abi-dumps prebuilts/fullsdk* \
                  cts test trusty external/trusty \
                  device/generic device/google device/sample \
                  kernel/prebuilts kernel/tests
+          if [ -d /tmp/cf_apex_keys ]; then
+            mkdir -p device/google/cuttlefish/apex
+            cp -a /tmp/cf_apex_keys device/google/cuttlefish/apex/keys
+          fi
           if [ -d /tmp/csuite_soong_plugin ]; then
             mkdir -p test/app_compat/csuite/tools
             cp -a /tmp/csuite_soong_plugin test/app_compat/csuite/tools/csuite_test

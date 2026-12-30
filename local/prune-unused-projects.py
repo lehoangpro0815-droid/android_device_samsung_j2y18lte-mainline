@@ -32,6 +32,7 @@ ALWAYS_KEEP = (
     "kernel/mainline",
     "hardware/mainline",
     "vendor/mainline",
+    "device/google/cuttlefish/apex",
     "prebuilts/build-tools",   # the ninja binary running this build
     # soong_ui.bash bootstraps soong_ui/mk2rbc/rbcrun/release-config with
     # microfactory on every invocation and scans these Go pkg-paths even
