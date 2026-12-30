@@ -16,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "ninja target"
+        description: "ninja target (vendorimage; system comes from the arm64 LineageOS 24 GSI)"
         required: false
-        default: "systemimage"
+        default: "vendorimage"
       dexpreopt:
         description: "WITH_DEXPREOPT (false saves ~7 GiB)"
         required: false
@@ -498,10 +498,7 @@ jobs:
           # including trees the previous run had pruned.  Drop them before
           # restoring mtimes: their Android.bp files are otherwise newer than
           # the restored Soong graph.
-          PRUNE_TARGETS=("$TARGET")
-          if [ "$TARGET" = systemimage ]; then
-            PRUNE_TARGETS+=(ramdisk bootimage)
-          fi
+          PRUNE_TARGETS=("$TARGET" ramdisk bootimage)
           python3 "$GITHUB_WORKSPACE/local/prune-unused-projects.py" \
             "$NINJA" "$NINJA_FILE" "${PRUNE_TARGETS[@]}"
           python3 "$GITHUB_WORKSPACE/local/source-manifest.py" restore-mtimes \
@@ -712,10 +709,7 @@ jobs:
           # hardware/mainline and vendor/mainline, build/{make,soong} and the
           # ninja binary's own project.  ramdisk/bootimage are included so
           # their extra host tools and init files survive too.
-          PRUNE_TARGETS=("$TARGET")
-          if [ "$TARGET" = systemimage ]; then
-            PRUNE_TARGETS+=(ramdisk bootimage)
-          fi
+          PRUNE_TARGETS=("$TARGET" ramdisk bootimage)
           python3 "$GITHUB_WORKSPACE/local/prune-unused-projects.py" \
             "$NINJA" "$NINJA_FILE" "${PRUNE_TARGETS[@]}"
           test -x "$NINJA"
@@ -810,7 +804,8 @@ jobs:
           # them afterwards, separately and tolerantly: a failure here must
           # not throw away the hours spent on systemimage, and the boot.img
           # can always be packed locally with local/mkbootimg-los24.sh.
-          if [ "$TARGET" = systemimage ] && [ "$rc" -eq 0 ]; then
+          if [ "$TARGET" = systemimage ] || [ "$TARGET" = vendorimage ]; then
+            if [ "$rc" -eq 0 ]; then
             set +e
             timeout --foreground --signal=INT --kill-after=120 900 \
               "$NINJA" -f "$NINJA_FILE" -d keepdepfile -d keeprsp \
@@ -829,6 +824,7 @@ jobs:
             set -e
             echo "vendorimage rc=$vendor_rc"
             ls -l out/target/product/j2y18lte/vendor.img 2>/dev/null || true
+            fi
           fi
 
           STATE=success
