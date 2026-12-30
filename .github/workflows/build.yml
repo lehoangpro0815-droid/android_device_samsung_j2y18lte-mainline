@@ -325,7 +325,7 @@ jobs:
           cd source
           export LC_ALL=C
           . build/envsetup.sh
-          lunch lineage_j2y18lte-userdebug
+          lunch lineage_j2y18lte-cp2a-userdebug
           echo "TARGET_PRODUCT=$TARGET_PRODUCT"
           echo "TARGET_ARCH=$TARGET_ARCH TARGET_2ND_ARCH=$TARGET_2ND_ARCH"
 
@@ -562,7 +562,7 @@ jobs:
           export PYTHONDONTWRITEBYTECODE=1
           export BUILD_DATETIME_FILE="$OUT_DIR/build_date.txt"
           . build/envsetup.sh
-          lunch lineage_j2y18lte-userdebug
+          lunch lineage_j2y18lte-cp2a-userdebug
           df -h / | tail -1
           # Every failure so far has been in the Soong analysis, which takes a
           # minute.  Run it on its own first so a bad module graph is reported
