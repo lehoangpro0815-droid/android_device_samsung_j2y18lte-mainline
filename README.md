@@ -1,3 +1,4 @@
+Currently testing the build
 # LineageOS 24.0 (Android 17) for Samsung Galaxy J2 Pro 2018
 
 Unofficial arm64 device tree for **SM-J250F/G (`j2y18lte`)** with a mainline
