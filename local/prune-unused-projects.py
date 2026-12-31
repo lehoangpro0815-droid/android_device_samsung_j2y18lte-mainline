@@ -33,6 +33,7 @@ ALWAYS_KEEP = (
     "hardware/mainline",
     "vendor/mainline",
     "device/google/cuttlefish/apex",
+    "external/dtc",             # dtc_version_gen.h is a ninja input of the DTB/kernel rules
     "prebuilts/build-tools",   # the ninja binary running this build
     # soong_ui.bash bootstraps soong_ui/mk2rbc/rbcrun/release-config with
     # microfactory on every invocation and scans these Go pkg-paths even
